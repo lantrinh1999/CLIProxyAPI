@@ -2,7 +2,10 @@ package keyshop
 
 import (
 	"database/sql"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -72,6 +75,22 @@ const adminRequestFrom = ` FROM requests r
 LEFT JOIN keys k ON k.id = r.key_id
 LEFT JOIN model_groups g ON g.id = k.group_id`
 
+// adminAggregateFrom serves the dashboard aggregate queries: the join to
+// model_groups is only needed for the group name on the page query.
+const adminAggregateFrom = ` FROM requests r
+LEFT JOIN keys k ON k.id = r.key_id`
+
+// aggregateFrom returns the FROM clause for an aggregate over one filter. The
+// join to keys is only needed when the filter references its columns (customer,
+// group, search); without a filter on keys the unjoined scan is several times
+// cheaper, which dominates the dashboard cost.
+func aggregateFrom(where string) string {
+	if strings.Contains(where, "k.") {
+		return adminAggregateFrom
+	}
+	return " FROM requests r "
+}
+
 func (q AdminRequestQuery) where() (string, []any) {
 	where := ` WHERE 1=1`
 	var args []any
@@ -130,10 +149,11 @@ func tokPerSec(output, latencyMs, ttftMs int64) *float64 {
 	return &value
 }
 
-// AdminRequests returns one page of the operator request log plus a summary of the whole filter.
+// AdminRequests returns one page of the operator request log plus a summary of
+// the whole filter. It reads through the read-only pool and never takes s.mu,
+// so a slow dashboard load cannot block request writes.
 func (s *Store) AdminRequests(q AdminRequestQuery) ([]AdminRequest, PageInfo, RequestSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	db := s.readDB()
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 25
@@ -146,7 +166,7 @@ func (s *Store) AdminRequests(q AdminRequestQuery) ([]AdminRequest, PageInfo, Re
 		return nil, PageInfo{}, RequestSummary{}, err
 	}
 	where, args := q.where()
-	summary, err := s.requestSummaryOn(where, args)
+	summary, err := s.requestSummaryOn(db, where, args)
 	if err != nil {
 		return nil, PageInfo{}, RequestSummary{}, err
 	}
@@ -161,7 +181,7 @@ r.provider, r.auth_id, r.auth_index, r.auth_type, r.effort, r.service_tier, r.re
 	}
 	query += ` ORDER BY r.requested_at DESC, r.request_id DESC LIMIT ?`
 	pageArgs = append(pageArgs, limit+1)
-	rows, err := s.db.Query(query, pageArgs...)
+	rows, err := db.Query(query, pageArgs...)
 	if err != nil {
 		return nil, PageInfo{}, RequestSummary{}, err
 	}
@@ -197,18 +217,26 @@ r.provider, r.auth_id, r.auth_index, r.auth_type, r.effort, r.service_tier, r.re
 	return items, page, summary, nil
 }
 
-func (s *Store) requestSummaryOn(where string, args []any) (RequestSummary, error) {
+// requestSummaryOn returns the aggregate over one filter, memoized for
+// statsCacheTTL so paging through one filter reuses the full-log COUNT/SUM.
+func (s *Store) requestSummaryOn(db *sql.DB, where string, args []any) (RequestSummary, error) {
+	return cachedStats(s, statsCacheKey("summary", where, args), func() (RequestSummary, error) {
+		return s.computeSummary(db, where, args)
+	})
+}
+
+func (s *Store) computeSummary(db *sql.DB, where string, args []any) (RequestSummary, error) {
 	var out RequestSummary
 	var latencyN, ttftN int64
 	var latencySum, ttftSum int64
-	err := s.db.QueryRow(`SELECT COUNT(1),
+	err := db.QueryRow(`SELECT COUNT(1),
 COALESCE(SUM(CASE WHEN r.status='succeeded' THEN 1 ELSE 0 END),0),
 COALESCE(SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END),0),
 COALESCE(SUM(CASE WHEN r.status IN ('canceled','cancelled') THEN 1 ELSE 0 END),0),
 COALESCE(SUM(CASE WHEN r.status='rejected' THEN 1 ELSE 0 END),0),
 COALESCE(SUM(r.input_tokens),0), COALESCE(SUM(r.output_tokens),0), COALESCE(SUM(r.reasoning_tokens),0), COALESCE(SUM(r.cached_tokens),0), COALESCE(SUM(r.billed_tokens),0),
 COALESCE(SUM(CASE WHEN r.latency_ms>0 THEN r.latency_ms ELSE 0 END),0), COALESCE(SUM(CASE WHEN r.latency_ms>0 THEN 1 ELSE 0 END),0),
-COALESCE(SUM(CASE WHEN r.ttft_ms>0 THEN r.ttft_ms ELSE 0 END),0), COALESCE(SUM(CASE WHEN r.ttft_ms>0 THEN 1 ELSE 0 END),0)`+adminRequestFrom+where, args...).
+COALESCE(SUM(CASE WHEN r.ttft_ms>0 THEN r.ttft_ms ELSE 0 END),0), COALESCE(SUM(CASE WHEN r.ttft_ms>0 THEN 1 ELSE 0 END),0)`+aggregateFrom(where)+where, args...).
 		Scan(&out.Total, &out.Succeeded, &out.Failed, &out.Canceled, &out.Rejected, &out.Input, &out.Output, &out.Reasoning, &out.Cached, &out.Billed,
 			&latencySum, &latencyN, &ttftSum, &ttftN)
 	if err != nil {
@@ -272,12 +300,13 @@ type UsageStats struct {
 
 const topLimit = 8
 
-// UsageStats aggregates the request log for the dashboard. bucket is "hour" or "day".
+// UsageStats aggregates the request log for the dashboard. bucket is "hour" or
+// "day". The result is memoized for statsCacheTTL; a "now" window is truncated
+// to the minute so repeated dashboard polls share one cache entry. The From/To
+// response fields report the exact window that was aggregated.
 func (s *Store) UsageStats(from, to time.Time, bucket string) (UsageStats, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if to.IsZero() {
-		to = s.cfg.Now().UTC()
+		to = s.cfg.Now().UTC().Truncate(time.Minute)
 	}
 	if from.IsZero() {
 		from = to.Add(-24 * time.Hour)
@@ -286,27 +315,91 @@ func (s *Store) UsageStats(from, to time.Time, bucket string) (UsageStats, error
 	if bucket != "hour" {
 		bucket, width = "day", 10
 	}
+	key := statsCacheKey("usage:"+bucket, from.UTC().Format(time.RFC3339Nano), to.UTC().Format(time.RFC3339Nano))
+	return cachedStats(s, key, func() (UsageStats, error) {
+		return s.computeUsageStats(s.readDB(), from, to, bucket, width)
+	})
+}
+
+// computeUsageStats runs the full aggregation in six independent scans of the
+// same window: one combined query builds both the per-bucket series and the
+// whole-window summary, four grouped scans build the top tables, and the
+// latency percentiles come from a single column scan (see latency). All six
+// run across the read pool's two connections at once, so the wall cost is
+// about half the total scan work.
+func (s *Store) computeUsageStats(db *sql.DB, from, to time.Time, bucket string, width int) (UsageStats, error) {
 	out := UsageStats{From: from.UTC().Format(time.RFC3339), To: to.UTC().Format(time.RFC3339), Bucket: bucket}
 	q := AdminRequestQuery{From: from, To: to}
 	where, args := q.where()
-	var err error
-	if out.Summary, err = s.requestSummaryOn(where, args); err != nil {
-		return UsageStats{}, err
+	var summaryPart UsageStats
+	tops := make([][]UsageRank, 4)
+	lat := LatencyStats{}
+	jobErrs := make([]error, 6)
+	var jobs sync.WaitGroup
+	jobs.Add(6)
+	go func() {
+		defer jobs.Done()
+		summaryPart, jobErrs[0] = s.loadSummarySeries(db, where, args, width)
+	}()
+	go func() {
+		defer jobs.Done()
+		tops[0], jobErrs[1] = s.rank(db, aggregateFrom(where), `CASE WHEN r.model='' THEN r.requested_model ELSE r.model END`, `''`, where, args)
+	}()
+	go func() {
+		defer jobs.Done()
+		tops[1], jobErrs[2] = s.rank(db, adminAggregateFrom, `r.key_id`, `COALESCE(MAX(k.customer),'')`, where, args, `COALESCE(MAX(k.label), r.key_id)`)
+	}()
+	go func() {
+		defer jobs.Done()
+		tops[2], jobErrs[3] = s.rank(db, adminAggregateFrom, `COALESCE(k.customer,'')`, `''`, where+` AND COALESCE(k.customer,'')<>''`, args)
+	}()
+	go func() {
+		defer jobs.Done()
+		tops[3], jobErrs[4] = s.rank(db, aggregateFrom(where), `r.auth_id`, `COALESCE(MAX(r.provider),'')`, where+` AND r.auth_id<>''`, args)
+	}()
+	go func() {
+		defer jobs.Done()
+		lat, jobErrs[5] = s.latency(db, where, args)
+	}()
+	jobs.Wait()
+	for _, jobErr := range jobErrs {
+		if jobErr != nil {
+			return UsageStats{}, jobErr
+		}
 	}
+	out.Summary, out.Series = summaryPart.Summary, summaryPart.Series
+	out.TopModels, out.TopKeys, out.TopCustomers, out.TopAccounts = tops[0], tops[1], tops[2], tops[3]
+	out.Latency = lat
 	if out.Summary.Input > 0 {
 		out.CacheHitRatio = float64(out.Summary.Cached) / float64(out.Summary.Input)
 	}
-	out.Series = []UsageBucket{}
-	rows, err := s.db.Query(`SELECT substr(r.requested_at,1,`+strconv.Itoa(width)+`) AS b, COUNT(1),
+	return out, nil
+}
+
+// loadSummarySeries builds the per-bucket series and the whole-window summary
+// from one grouped scan. Every requests row has a non-empty requested_at, so
+// each row lands in exactly one bucket and summing the buckets reproduces the
+// summary exactly, including the latency averages and the reasoning/cached
+// token sums that ride along in the same scan.
+func (s *Store) loadSummarySeries(db *sql.DB, where string, args []any, width int) (UsageStats, error) {
+	var out UsageStats
+	var latencyTotal, latencyCount, ttftTotal, ttftCount int64
+	var reasoningSum, cachedSum int64
+	rows, err := db.Query(`SELECT substr(r.requested_at,1,`+strconv.Itoa(width)+`) AS b, COUNT(1),
 SUM(CASE WHEN r.status='succeeded' THEN 1 ELSE 0 END), SUM(CASE WHEN r.status='failed' THEN 1 ELSE 0 END),
 SUM(CASE WHEN r.status='rejected' THEN 1 ELSE 0 END), SUM(CASE WHEN r.status IN ('canceled','cancelled') THEN 1 ELSE 0 END),
-SUM(r.input_tokens), SUM(r.output_tokens), SUM(r.billed_tokens)`+adminRequestFrom+where+` GROUP BY b ORDER BY b`, args...)
+SUM(r.input_tokens), SUM(r.output_tokens), SUM(r.reasoning_tokens), SUM(r.cached_tokens), SUM(r.billed_tokens),
+COALESCE(SUM(CASE WHEN r.latency_ms>0 THEN r.latency_ms ELSE 0 END),0), COALESCE(SUM(CASE WHEN r.latency_ms>0 THEN 1 ELSE 0 END),0),
+COALESCE(SUM(CASE WHEN r.ttft_ms>0 THEN r.ttft_ms ELSE 0 END),0), COALESCE(SUM(CASE WHEN r.ttft_ms>0 THEN 1 ELSE 0 END),0)`+aggregateFrom(where)+where+` GROUP BY b ORDER BY b`, args...)
 	if err != nil {
 		return UsageStats{}, err
 	}
+	out.Series = []UsageBucket{}
 	for rows.Next() {
 		var item UsageBucket
-		if err = rows.Scan(&item.Start, &item.Requests, &item.Succeeded, &item.Failed, &item.Rejected, &item.Canceled, &item.Input, &item.Output, &item.Billed); err != nil {
+		var reasoning, cached, latencySum, latencyN, ttftSum, ttftN int64
+		if err = rows.Scan(&item.Start, &item.Requests, &item.Succeeded, &item.Failed, &item.Rejected, &item.Canceled, &item.Input, &item.Output, &reasoning, &cached, &item.Billed,
+			&latencySum, &latencyN, &ttftSum, &ttftN); err != nil {
 			_ = rows.Close()
 			return UsageStats{}, err
 		}
@@ -316,34 +409,53 @@ SUM(r.input_tokens), SUM(r.output_tokens), SUM(r.billed_tokens)`+adminRequestFro
 			item.Start += "T00:00:00Z"
 		}
 		out.Series = append(out.Series, item)
+		reasoningSum += reasoning
+		cachedSum += cached
+		latencyTotal += latencySum
+		latencyCount += latencyN
+		ttftTotal += ttftSum
+		ttftCount += ttftN
 	}
 	if err = rows.Close(); err != nil {
 		return UsageStats{}, err
 	}
-	if out.TopModels, err = s.rank(`CASE WHEN r.model='' THEN r.requested_model ELSE r.model END`, `''`, where, args); err != nil {
+	if err = rows.Err(); err != nil {
 		return UsageStats{}, err
 	}
-	if out.TopKeys, err = s.rank(`r.key_id`, `COALESCE(MAX(k.customer),'')`, where, args, `COALESCE(MAX(k.label), r.key_id)`); err != nil {
-		return UsageStats{}, err
+	for _, item := range out.Series {
+		out.Summary.Total += item.Requests
+		out.Summary.Succeeded += item.Succeeded
+		out.Summary.Failed += item.Failed
+		out.Summary.Rejected += item.Rejected
+		out.Summary.Canceled += item.Canceled
+		out.Summary.Input += item.Input
+		out.Summary.Output += item.Output
+		out.Summary.Billed += item.Billed
 	}
-	if out.TopCustomers, err = s.rank(`COALESCE(k.customer,'')`, `''`, where+` AND COALESCE(k.customer,'')<>''`, args); err != nil {
-		return UsageStats{}, err
-	}
-	if out.TopAccounts, err = s.rank(`r.auth_id`, `COALESCE(MAX(r.provider),'')`, where+` AND r.auth_id<>''`, args); err != nil {
-		return UsageStats{}, err
-	}
-	if out.Latency, err = s.latency(where, args); err != nil {
-		return UsageStats{}, err
+	out.Summary.Reasoning = reasoningSum
+	out.Summary.Cached = cachedSum
+	out.Summary.AvgLatencyMs = avgRatio(latencyTotal, latencyCount)
+	out.Summary.AvgTTFTMs = avgRatio(ttftTotal, ttftCount)
+	if done := out.Summary.Succeeded + out.Summary.Failed; done > 0 {
+		out.Summary.ErrorRate = float64(out.Summary.Failed) / float64(done)
 	}
 	return out, nil
 }
 
-func (s *Store) rank(idExpr, detailExpr, where string, args []any, labelExpr ...string) ([]UsageRank, error) {
+// avgRatio is sum/n guarded for n == 0.
+func avgRatio(sum, n int64) float64 {
+	if n <= 0 {
+		return 0
+	}
+	return float64(sum) / float64(n)
+}
+
+func (s *Store) rank(db *sql.DB, from, idExpr, detailExpr, where string, args []any, labelExpr ...string) ([]UsageRank, error) {
 	label := idExpr
 	if len(labelExpr) > 0 {
 		label = labelExpr[0]
 	}
-	rows, err := s.db.Query(`SELECT `+idExpr+` AS rank_id, `+label+`, `+detailExpr+`, COUNT(1) AS n, COALESCE(SUM(r.billed_tokens),0)`+adminRequestFrom+where+
+	rows, err := db.Query(`SELECT `+idExpr+` AS rank_id, `+label+`, `+detailExpr+`, COUNT(1) AS n, COALESCE(SUM(r.billed_tokens),0)`+from+where+
 		` AND `+idExpr+` <> '' GROUP BY rank_id ORDER BY n DESC, rank_id LIMIT `+strconv.Itoa(topLimit), args...)
 	if err != nil {
 		return nil, err
@@ -360,40 +472,53 @@ func (s *Store) rank(idExpr, detailExpr, where string, args []any, labelExpr ...
 	return out, rows.Err()
 }
 
-func (s *Store) latency(where string, args []any) (LatencyStats, error) {
-	var out LatencyStats
-	var err error
-	if out.LatencyP50, err = s.percentile("latency_ms", 50, where, args); err != nil {
-		return out, err
+// latency computes the nearest-rank percentiles over succeeded requests. One
+// scan selects the two latency columns and the percentiles are computed in Go:
+// the previous implementation ran a COUNT plus an ORDER BY..OFFSET full sort
+// per percentile (8 full-log scans), while one scan keeps the result exact.
+func (s *Store) latency(db *sql.DB, where string, args []any) (LatencyStats, error) {
+	filter := where + ` AND r.status='succeeded' AND (r.latency_ms>0 OR r.ttft_ms>0)`
+	rows, err := db.Query(`SELECT r.latency_ms, r.ttft_ms`+aggregateFrom(filter)+filter, args...)
+	if err != nil {
+		return LatencyStats{}, err
 	}
-	if out.LatencyP95, err = s.percentile("latency_ms", 95, where, args); err != nil {
-		return out, err
+	defer rows.Close()
+	var latencies, ttfts []int64
+	for rows.Next() {
+		var latencyMs, ttftMs int64
+		if err = rows.Scan(&latencyMs, &ttftMs); err != nil {
+			return LatencyStats{}, err
+		}
+		if latencyMs > 0 {
+			latencies = append(latencies, latencyMs)
+		}
+		if ttftMs > 0 {
+			ttfts = append(ttfts, ttftMs)
+		}
 	}
-	if out.TTFTP50, err = s.percentile("ttft_ms", 50, where, args); err != nil {
-		return out, err
+	if err = rows.Err(); err != nil {
+		return LatencyStats{}, err
 	}
-	out.TTFTP95, err = s.percentile("ttft_ms", 95, where, args)
-	return out, err
+	return LatencyStats{
+		LatencyP50: nearestRank(latencies, 50),
+		LatencyP95: nearestRank(latencies, 95),
+		TTFTP50:    nearestRank(ttfts, 50),
+		TTFTP95:    nearestRank(ttfts, 95),
+	}, nil
 }
 
-// percentile uses the nearest-rank method over succeeded requests that recorded the column.
-func (s *Store) percentile(column string, pct int, where string, args []any) (int64, error) {
-	filter := where + ` AND r.status='succeeded' AND r.` + column + ` > 0`
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(1)`+adminRequestFrom+filter, args...).Scan(&n); err != nil {
-		return 0, err
-	}
+// nearestRank returns the pct-th value of an unsorted sample by the
+// nearest-rank method: rank = ceil(n*pct/100), 1-based. It sorts in place; the
+// sample is always a locally built slice.
+func nearestRank(values []int64, pct int) int64 {
+	n := len(values)
 	if n == 0 {
-		return 0, nil
+		return 0
 	}
+	slices.Sort(values)
 	rank := (n*pct + 99) / 100
 	if rank < 1 {
 		rank = 1
 	}
-	var value int64
-	err := s.db.QueryRow(`SELECT r.`+column+adminRequestFrom+filter+` ORDER BY r.`+column+` LIMIT 1 OFFSET ?`, append(append([]any{}, args...), rank-1)...).Scan(&value)
-	if err == sql.ErrNoRows {
-		return 0, nil
-	}
-	return value, err
+	return values[rank-1]
 }

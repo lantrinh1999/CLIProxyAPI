@@ -647,6 +647,8 @@ type Manager struct {
 	cond   *sync.Cond
 	queue  []queueItem
 	closed bool
+	// lastBacklogWarn rate-limits the backlog warning emitted by Publish.
+	lastBacklogWarn time.Time
 
 	queueSink Plugin
 	pluginsMu sync.RWMutex
@@ -654,7 +656,16 @@ type Manager struct {
 	named     map[string]int
 }
 
-// NewManager constructs a manager with a buffered queue.
+// Records are never dropped: usage feeds billing plugins, so a slow plugin
+// shows up as a growing backlog (see QueueLen and the backlog warning in
+// Publish) rather than as lost records. buffer is accepted for compatibility
+// and does not bound the queue.
+const (
+	backlogWarnThreshold = 1024
+	backlogWarnInterval  = 30 * time.Second
+)
+
+// NewManager constructs a manager with an unbounded, never-dropping queue.
 func NewManager(buffer int) *Manager {
 	m := &Manager{}
 	m.cond = sync.NewCond(&m.mu)
@@ -794,8 +805,29 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		return
 	}
 	m.queue = append(m.queue, queueItem{ctx: ctx, record: record})
+	backlog := len(m.queue)
+	warn := false
+	if backlog >= backlogWarnThreshold {
+		if now := time.Now(); now.Sub(m.lastBacklogWarn) >= backlogWarnInterval {
+			m.lastBacklogWarn = now
+			warn = true
+		}
+	}
 	m.mu.Unlock()
+	if warn {
+		log.Warnf("usage: %d records pending delivery; a usage plugin is slower than request traffic", backlog)
+	}
 	m.cond.Signal()
+}
+
+// QueueLen reports how many usage records are waiting for delivery.
+func (m *Manager) QueueLen() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.queue)
 }
 
 func (m *Manager) run(ctx context.Context) {
@@ -811,6 +843,10 @@ func (m *Manager) run(ctx context.Context) {
 		item := m.queue[0]
 		m.queue[0] = queueItem{}
 		m.queue = m.queue[1:]
+		if len(m.queue) == 0 {
+			// Drop the backing array so a past burst does not pin its peak memory.
+			m.queue = nil
+		}
 		m.mu.Unlock()
 		m.dispatch(item)
 	}

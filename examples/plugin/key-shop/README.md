@@ -205,6 +205,10 @@ Completion is idempotent on `request_id`. Success bills input plus output. Failu
 
 SQLite through `modernc.org/sqlite`, WAL, `busy_timeout=5000`. Only the SHA-256 of the secret is stored, plus a 4-character prefix and the last 4 characters.
 
+## Performance
+
+Writes and reads run on separate pools: the single writer connection takes `s.mu` for every request write, and every dashboard read (request log, usage stats, stats summary, session page, key/partner/group/tunnel lists) runs on a read-only pool of 4 connections that WAL keeps beside the writer, so a slow dashboard load can never block request writes. Dashboard aggregates (usage stats, the request-log summary) are memoized for 10 seconds; hot request writes leave that memo alone so a write never pays for a cache wipe, while admin mutations (key update, usage reset, delete, group changes) still invalidate immediately — billing and quota numbers are never memoized and stay transactional.
+
 Tables:
 
 - `keys`: identity, label, customer, note, status, expiry, limit, used tokens, request count, `group_id`

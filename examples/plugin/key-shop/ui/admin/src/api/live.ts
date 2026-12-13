@@ -296,10 +296,12 @@ export function createLiveAdminService(): AdminService {
       }
     },
     async stats(_scenario?: Scenario) {
-      return mapStats(await call('GET', `${ROOT}/stats`))
+      return mapStats(await call('GET', `${ROOT}/stats`, undefined, 30000))
     },
     async usage(query: UsageQuery, _scenario?: Scenario) {
-      const data = await call('GET', `${ROOT}/stats/usage${queryString({ from: query.from, to: query.to, bucket: query.bucket })}`)
+      // Aggregating the request log can take several seconds on a large
+      // store; this read gets a longer timeout than the 8s default.
+      const data = await call('GET', `${ROOT}/stats/usage${queryString({ from: query.from, to: query.to, bucket: query.bucket })}`, undefined, 30000)
       return mapUsage(data)
     },
     async policy(_scenario?: Scenario) {
@@ -349,7 +351,7 @@ export function createLiveAdminService(): AdminService {
         ref: query.ref,
         page: query.page,
         page_size: query.pageSize,
-      })}`)
+      })}`, undefined, 30000)
       const keys = Array.isArray(data.keys) ? data.keys.map((item) => {
         const row = asRecord(item)
         return { ...mapKey(item), partnerId: pickString(row, 'partner_id'), partnerRef: pickString(row, 'partner_ref') }
@@ -430,7 +432,7 @@ export function createLiveAdminService(): AdminService {
         to: query.to,
         limit: query.limit,
         cursor: query.cursor,
-      })}`)
+      })}`, undefined, 30000)
       return {
         requests: Array.isArray(data.requests) ? data.requests.map(mapRequest) : [],
         nextCursor: pickString(data, 'next_cursor'),
@@ -538,7 +540,7 @@ export function createLiveAdminService(): AdminService {
         to: query.to,
         limit: query.limit,
         cursor: query.cursor,
-      })}`)
+      })}`, undefined, 30000)
       return {
         calls: Array.isArray(data.calls) ? data.calls.map(mapPartnerCall) : [],
         nextCursor: pickString(data, 'next_cursor'),
@@ -553,7 +555,7 @@ export function createLiveAdminService(): AdminService {
         to: query.to,
         limit: query.limit,
         cursor: query.cursor,
-      })}`)
+      })}`, undefined, 30000)
       return {
         orders: Array.isArray(data.orders) ? data.orders.map(mapPartnerOrder) : [],
         nextCursor: pickString(data, 'next_cursor'),

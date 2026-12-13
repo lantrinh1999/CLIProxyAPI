@@ -43,10 +43,10 @@ func (s *Store) DataDir() string {
 	return filepath.Dir(s.cfg.DataFile)
 }
 
+// ListTunnels returns every tunnel. It reads through the read-only pool and
+// never takes s.mu, so it cannot block request writes.
 func (s *Store) ListTunnels() ([]TunnelRow, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(`SELECT id, name, kind, target_url, token, autostart, desired, pid, public_url, last_error, created_at, updated_at FROM tunnels ORDER BY name COLLATE NOCASE, id`)
+	rows, err := s.readDB().Query(`SELECT id, name, kind, target_url, token, autostart, desired, pid, public_url, last_error, created_at, updated_at FROM tunnels ORDER BY name COLLATE NOCASE, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -66,13 +66,13 @@ func (s *Store) ListTunnels() ([]TunnelRow, error) {
 }
 
 func (s *Store) GetTunnel(id string) (TunnelRow, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.getTunnelLocked(id)
+	return s.getTunnelOn(s.readDB(), id)
 }
 
-func (s *Store) getTunnelLocked(id string) (TunnelRow, error) {
-	row := s.db.QueryRow(`SELECT id, name, kind, target_url, token, autostart, desired, pid, public_url, last_error, created_at, updated_at FROM tunnels WHERE id = ?`, id)
+// getTunnelOn reads one tunnel on a caller-owned handle without s.mu. The
+// locked write path uses s.getTunnelLocked on the writer connection instead.
+func (s *Store) getTunnelOn(q rowQuery, id string) (TunnelRow, error) {
+	row := q.QueryRow(`SELECT id, name, kind, target_url, token, autostart, desired, pid, public_url, last_error, created_at, updated_at FROM tunnels WHERE id = ?`, id)
 	got, err := scanTunnel(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TunnelRow{}, ErrTunnelNotFound
@@ -80,11 +80,15 @@ func (s *Store) getTunnelLocked(id string) (TunnelRow, error) {
 	return got, err
 }
 
+// getTunnelLocked is the write-path variant: it runs on the writer connection
+// while s.mu is held.
+func (s *Store) getTunnelLocked(id string) (TunnelRow, error) {
+	return s.getTunnelOn(s.db, id)
+}
+
 func (s *Store) CountTunnels() (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(1) FROM tunnels`).Scan(&n)
+	err := s.readDB().QueryRow(`SELECT COUNT(1) FROM tunnels`).Scan(&n)
 	return n, err
 }
 

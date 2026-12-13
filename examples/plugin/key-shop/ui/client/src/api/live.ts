@@ -27,6 +27,7 @@ export function createLiveClientService() {
     if (page > 1 && !cursor) throw new Error('Unable to load requests.')
     const response = await fetch(SESSION_PATH + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''), {
       headers: { Authorization: `Bearer ${secret}` },
+      signal: AbortSignal.timeout(30000),
     })
     const data = await readJSON(response)
     if (!response.ok) throw new Error(pickString(data, 'error') || 'Unable to open workspace.')

@@ -163,11 +163,10 @@ func planSame(current Plan, in PlanInput) bool {
 		current.Active == in.Active
 }
 
-// ListPlans returns every plan ordered by name.
+// ListPlans returns every plan ordered by name. It reads through the
+// read-only pool and never takes s.mu.
 func (s *Store) ListPlans() ([]Plan, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(planSelect + ` ORDER BY p.name COLLATE NOCASE, p.id`)
+	rows, err := s.readDB().Query(planSelect + ` ORDER BY p.name COLLATE NOCASE, p.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -183,11 +182,10 @@ func (s *Store) ListPlans() ([]Plan, error) {
 	return out, rows.Err()
 }
 
-// GetPlan returns one plan, or ErrPlanNotFound.
+// GetPlan returns one plan, or ErrPlanNotFound. It reads through the
+// read-only pool and never takes s.mu.
 func (s *Store) GetPlan(id string) (Plan, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.planOn(s.db, id)
+	return s.planOn(s.readDB(), id)
 }
 
 // CreatePlan inserts a plan at revision 1.

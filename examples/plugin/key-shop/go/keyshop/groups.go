@@ -332,10 +332,10 @@ func groupModelColumns(models []GroupModel) (string, string) {
 	return string(rawNames), string(rawAliases)
 }
 
+// ListGroups returns every group. It reads through the read-only pool and
+// never takes s.mu, so it cannot block request writes.
 func (s *Store) ListGroups() ([]Group, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(groupSelect + ` ORDER BY g.is_system DESC, g.name COLLATE NOCASE`)
+	rows, err := s.readDB().Query(groupSelect + ` ORDER BY g.is_system DESC, g.name COLLATE NOCASE`)
 	if err != nil {
 		return nil, err
 	}
@@ -351,10 +351,10 @@ func (s *Store) ListGroups() ([]Group, error) {
 	return out, rows.Err()
 }
 
+// Group loads one group for the management screens. It reads through the
+// read-only pool and never takes s.mu.
 func (s *Store) Group(id string) (Group, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.groupOn(s.db, id)
+	return s.groupOn(s.readDB(), id)
 }
 
 func (s *Store) groupOn(q rowQuery, id string) (Group, error) {
@@ -366,11 +366,10 @@ func (s *Store) groupOn(q rowQuery, id string) (Group, error) {
 }
 
 // GroupPolicy loads a group for request-time checks. KeyCount is always zero;
-// management screens use Group, which counts the keys.
+// management screens use Group, which counts the keys. It reads through the
+// read-only pool and never takes s.mu.
 func (s *Store) GroupPolicy(id string) (Group, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	g, err := scanGroup(s.db.QueryRow(groupPolicySelect+` WHERE g.id=?`, id))
+	g, err := scanGroup(s.readDB().QueryRow(groupPolicySelect+` WHERE g.id=?`, id))
 	if err == sql.ErrNoRows {
 		return Group{}, ErrGroupNotFound
 	}
@@ -416,6 +415,9 @@ func (s *Store) CreateGroup(in GroupInput) (Group, error) {
 		}
 		return Group{}, err
 	}
+	// Admin mutations are rare and must show fresh data immediately, unlike
+	// the hot per-request writes that leave the dashboard cache alone.
+	s.invalidateStats()
 	return s.groupOn(s.db, id)
 }
 
@@ -445,6 +447,7 @@ func (s *Store) UpdateGroup(id string, in GroupInput) (Group, error) {
 		}
 		return Group{}, err
 	}
+	s.invalidateStats()
 	return s.groupOn(s.db, id)
 }
 
@@ -466,7 +469,11 @@ func (s *Store) DeleteGroup(id string) error {
 		return inUse
 	}
 	_, err = s.db.Exec(`DELETE FROM model_groups WHERE id=?`, id)
-	return err
+	if err != nil {
+		return err
+	}
+	s.invalidateStats()
+	return nil
 }
 
 // GroupAllows reports whether a key's group admits the model. Keys without a

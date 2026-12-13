@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,12 +70,28 @@ type Store struct {
 	cfg Config
 	mu  sync.Mutex
 
+	// rdb is an optional read-only pool over the same SQLite file. WAL lets
+	// readers run beside the single writer connection, so the dashboard
+	// reads (AdminRequests, UsageStats, StatsSummary, the session page, the
+	// key/partner/group/tunnel lists) run on it without s.mu and can never
+	// block request writes. It is nil when the read-only open failed and
+	// reads then fall back to db.
+	rdb *sql.DB
+
 	// Per-key cache for the session model-usage breakdown: a short TTL keeps
 	// repeated dashboard loads off the aggregation query. It has its own mutex
 	// so cache bookkeeping never contends with store writes.
 	modelUsageMu      sync.Mutex
 	modelUsageCache   map[string]modelUsageEntry
 	modelUsageFlights map[string]*modelUsageFlight
+
+	// Stats cache for the admin dashboard aggregates; same pattern as the
+	// model-usage cache, with its own mutex separate from s.mu. See
+	// logs_cache.go. statsTTL is a field so tests can disable caching with 0.
+	statsMu      sync.Mutex
+	statsCache   map[string]statsEntry
+	statsFlights map[string]*statsFlight
+	statsTTL     time.Duration
 }
 
 // modelUsageCacheTTL is how long a computed breakdown stays cached per key.
@@ -317,7 +334,8 @@ func Open(cfg Config) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	cfg.DataFile = path
-	store := &Store{db: db, cfg: cfg, modelUsageCache: map[string]modelUsageEntry{}, modelUsageFlights: map[string]*modelUsageFlight{}}
+	store := &Store{db: db, cfg: cfg, modelUsageCache: map[string]modelUsageEntry{}, modelUsageFlights: map[string]*modelUsageFlight{},
+		statsCache: map[string]statsEntry{}, statsFlights: map[string]*statsFlight{}, statsTTL: statsCacheTTL}
 	if err := store.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -326,6 +344,20 @@ func Open(cfg Config) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// The migrate run leaves the database in WAL mode, so a second read-only
+	// pool can serve dashboard reads beside the single writer. A failure is
+	// not fatal: reads fall back to the primary connection.
+	if rdb, err := openReadOnly(path); err != nil {
+		log.Printf("key-shop: read-only pool unavailable; dashboard reads use the primary connection: %v", err)
+	} else {
+		// Four connections: the six-way usage aggregation plus the moved
+		// session/page/partner reads share this pool, so parallel dashboard
+		// scans do not queue behind one another. WAL readers never block the
+		// single writer connection.
+		rdb.SetMaxOpenConns(4)
+		rdb.SetMaxIdleConns(4)
+		store.rdb = rdb
+	}
 	return store, nil
 }
 
@@ -333,7 +365,23 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	return s.db.Close()
+	err := s.db.Close()
+	if s.rdb != nil {
+		if errRdb := s.rdb.Close(); errRdb != nil && err == nil {
+			err = errRdb
+		}
+	}
+	return err
+}
+
+// readDB returns the read-only pool when available, else the primary
+// connection. Only dashboard reads belong here; every write and every locked
+// helper keeps using s.db under s.mu.
+func (s *Store) readDB() *sql.DB {
+	if s.rdb != nil {
+		return s.rdb
+	}
+	return s.db
 }
 
 func (s *Store) migrate() error {
@@ -693,15 +741,18 @@ func batchLabel(label, id string) string {
 	return label + "-" + id
 }
 
+// StatsSummary aggregates the keys table for the admin dashboard. It reads
+// through the read-only pool and never takes s.mu, so it cannot block request
+// writes; the numbers are read in one query so they are consistent with each
+// other.
 func (s *Store) StatsSummary() (StatsSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	db := s.readDB()
 	var out StatsSummary
 	now := s.cfg.Now().UTC()
 	within7d := now.Add(7 * 24 * time.Hour)
 	nowText := now.Format(time.RFC3339Nano)
 	withinText := within7d.Format(time.RFC3339Nano)
-	err := s.db.QueryRow(`SELECT
+	err := db.QueryRow(`SELECT
 COUNT(1), COALESCE(SUM(tokens_used), 0), COALESCE(SUM(request_count), 0),
 COALESCE(SUM(request_quota_used), 0), COALESCE(SUM(request_success_count), 0), COALESCE(SUM(request_failure_count), 0), COALESCE(SUM(request_canceled_count), 0), COALESCE(SUM(request_rejected_count), 0),
 COALESCE(SUM(CASE WHEN status='disabled' THEN 1 ELSE 0 END), 0),
@@ -740,9 +791,10 @@ func (s *Store) ListPageGroup(query, status, group string, page, pageSize int) (
 }
 
 // ListPagePartner is ListPageGroup limited to one partner and/or one partner ref.
+// It reads through the read-only pool and never takes s.mu, so a slow key list
+// cannot block request writes.
 func (s *Store) ListPagePartner(query, status, group, partner, ref string, page, pageSize int) ([]Key, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	db := s.readDB()
 	if page < 1 {
 		page = 1
 	}
@@ -768,11 +820,11 @@ func (s *Store) ListPagePartner(query, status, group, partner, ref string, page,
 		args = append(args, ref)
 	}
 	from, reserved := listSource(status)
-	if err := s.db.QueryRow(`SELECT COUNT(1) FROM `+from+` WHERE `+where, args...).Scan(&total); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(1) FROM `+from+` WHERE `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	offset := (page - 1) * pageSize
-	rows, err := s.db.Query(`SELECT `+keyColumns+`, `+reserved+` FROM `+from+` WHERE `+where+` ORDER BY keys.created_at DESC, keys.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, offset)...)
+	rows, err := db.Query(`SELECT `+keyColumns+`, `+reserved+` FROM `+from+` WHERE `+where+` ORDER BY keys.created_at DESC, keys.id DESC LIMIT ? OFFSET ?`, append(args, pageSize, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -890,6 +942,9 @@ func (s *Store) Update(in UpdateInput) (Key, error) {
 	if err != nil {
 		return Key{}, err
 	}
+	// Admin mutations are rare and must show fresh data immediately, unlike
+	// the hot per-request writes that leave the dashboard cache alone.
+	s.invalidateStats()
 	return s.keyByID(in.ID)
 }
 
@@ -920,6 +975,9 @@ func (s *Store) ResetUsage(id string) (Key, error) {
 		return Key{}, err
 	}
 	s.invalidateModelUsage(id)
+	// Admin mutations are rare and must show fresh data immediately, unlike
+	// the hot per-request writes that leave the dashboard cache alone.
+	s.invalidateStats()
 	return s.keyByID(id)
 }
 
@@ -928,6 +986,7 @@ func (s *Store) Delete(id string) error {
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`UPDATE keys SET deleted_at=? WHERE id=? AND deleted_at IS NULL`, s.cfg.Now().UTC().Format(time.RFC3339Nano), id)
 	s.invalidateModelUsage(id)
+	s.invalidateStats()
 	return err
 }
 
@@ -1355,8 +1414,7 @@ func (s *Store) Requests(q RequestQuery) ([]Request, error) {
 }
 
 func (s *Store) RequestsPage(q RequestQuery) ([]Request, PageInfo, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Reads through the read-only pool; s.mu is not taken.
 	limit := q.Limit
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -1381,8 +1439,9 @@ func (s *Store) RequestsPage(q RequestQuery) ([]Request, PageInfo, error) {
 	}
 	filter := `(?='' OR key_id=?) AND (?='' OR status=?) AND (?='' OR model=?) AND (?='' OR rejection_code=?) AND (?='' OR requested_at>=?) AND (?='' OR requested_at<=?)`
 	filterArgs := []any{q.KeyID, q.KeyID, q.Status, q.Status, q.Model, q.Model, q.RejectionCode, q.RejectionCode, from, from, to, to}
+	db := s.readDB()
 	var total int
-	if err = s.db.QueryRow(`SELECT COUNT(1) FROM requests WHERE `+filter, filterArgs...).Scan(&total); err != nil {
+	if err = db.QueryRow(`SELECT COUNT(1) FROM requests WHERE `+filter, filterArgs...).Scan(&total); err != nil {
 		return nil, PageInfo{}, err
 	}
 	query := `SELECT ` + requestColumns + ` FROM requests WHERE ` + filter
@@ -1393,7 +1452,7 @@ func (s *Store) RequestsPage(q RequestQuery) ([]Request, PageInfo, error) {
 	}
 	query += ` ORDER BY requested_at DESC, request_id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit+1, offset)
-	rows, err := s.db.Query(query, args...)
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, PageInfo{}, err
 	}
@@ -1417,14 +1476,17 @@ func (s *Store) Session(secret string, limit int) (Session, error) {
 	return session, err
 }
 
+// SessionPage returns one key with its own request page. It reads through the
+// read-only pool and never takes s.mu, so a slow client session cannot block
+// request writes. lookupOn/keyByIDOn run on the same pool without the store
+// lock.
 func (s *Store) SessionPage(secret string, limit int, cursor string) (Session, PageInfo, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	row, err := s.lookup(HashSecret(secret))
+	db := s.readDB()
+	row, err := s.lookupOn(db, HashSecret(secret))
 	if err != nil {
 		return Session{}, PageInfo{}, err
 	}
-	key, err := s.keyByID(row.id)
+	key, err := s.keyByIDOn(db, row.id)
 	if err != nil {
 		return Session{}, PageInfo{}, err
 	}
@@ -1436,7 +1498,7 @@ func (s *Store) SessionPage(secret string, limit int, cursor string) (Session, P
 		return Session{}, PageInfo{}, err
 	}
 	var total int
-	if err = s.db.QueryRow(`SELECT COUNT(1) FROM requests WHERE key_id=?`, row.id).Scan(&total); err != nil {
+	if err = db.QueryRow(`SELECT COUNT(1) FROM requests WHERE key_id=?`, row.id).Scan(&total); err != nil {
 		return Session{}, PageInfo{}, err
 	}
 	query := `SELECT ` + requestColumns + ` FROM requests WHERE key_id=?`
@@ -1447,7 +1509,7 @@ func (s *Store) SessionPage(secret string, limit int, cursor string) (Session, P
 	}
 	query += ` ORDER BY requested_at DESC, request_id DESC LIMIT ?`
 	args = append(args, limit+1)
-	rows, err := s.db.Query(query, args...)
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		return Session{}, PageInfo{}, err
 	}
@@ -1527,12 +1589,12 @@ func (s *Store) invalidateModelUsage(keyID string) {
 // only models that were actually billed (SUM(billed_tokens) > 0) are returned,
 // sorted by total billed tokens then model name. The breakdown is built from
 // the retained log, so after pruning or a usage reset it can be lower than
-// the key's tokens_used. The database is opened with a single connection, so
-// reads serialize on it regardless; s.mu keeps store-level ordering.
+// the key's tokens_used. It reads through the read-only pool and never takes
+// s.mu, so it cannot block request writes; the cache flight above keeps one
+// aggregation per key at a time.
 func (s *Store) computeModelUsage(keyID string) ([]ModelUsage, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(`
+	db := s.readDB()
+	rows, err := db.Query(`
 SELECT model, COUNT(1), SUM(input_tokens), SUM(output_tokens), SUM(reasoning_tokens), SUM(cached_tokens), SUM(billed_tokens),
   MIN(requested_at), MAX(requested_at)
 FROM requests

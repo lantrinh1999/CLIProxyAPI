@@ -494,11 +494,11 @@ func (s *Store) DeletePartner(id string) error {
 	return nil
 }
 
-// ListPartners returns live partners with their 24h stats.
+// ListPartners returns live partners with their 24h stats. It reads through
+// the read-only pool and never takes s.mu, so it cannot block request writes.
 func (s *Store) ListPartners() ([]Partner, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(partnerSelect + ` WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE, id`)
+	db := s.readDB()
+	rows, err := db.Query(partnerSelect + ` WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +519,7 @@ func (s *Store) ListPartners() ([]Partner, error) {
 		return nil, err
 	}
 	for i := range out {
-		stats, err := s.partnerStatsOn(s.db, out[i])
+		stats, err := s.partnerStatsOn(db, out[i])
 		if err != nil {
 			return nil, err
 		}
@@ -528,35 +528,48 @@ func (s *Store) ListPartners() ([]Partner, error) {
 	return out, nil
 }
 
+// lastUsedStampInterval is the minimum gap between last_used_at writes: a
+// partner hammering the public API must not pay a writer round trip (and the
+// store lock) on every call.
+const lastUsedStampInterval = 60 * time.Second
+
 // AuthenticatePartner resolves a ksp_ bearer token and stamps last_used_at.
+// The SELECT runs on the read-only pool without the store lock; the stamp is
+// written on the writer connection only when the stored last_used_at is older
+// than lastUsedStampInterval, so consecutive calls within the interval skip
+// both s.mu and the UPDATE and return the stored value.
 func (s *Store) AuthenticatePartner(token string) (Partner, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return Partner{}, ErrPartnerUnauthorized
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	partner, err := scanPartner(s.db.QueryRow(partnerSelect+` WHERE secret_hash=? AND deleted_at IS NULL`, HashSecret(token)))
+	partner, err := scanPartner(s.readDB().QueryRow(partnerSelect+` WHERE secret_hash=? AND deleted_at IS NULL`, HashSecret(token)))
 	if err == sql.ErrNoRows {
 		return Partner{}, ErrPartnerUnauthorized
 	}
 	if err != nil {
 		return Partner{}, err
 	}
-	if partner.Status == "disabled" {
-		// Every authenticated call stamps last_used_at, including the 403 path.
-		now := s.cfg.Now().UTC()
-		if _, err = s.db.Exec(`UPDATE partners SET last_used_at=? WHERE id=?`, partnerTime(now), partner.ID); err != nil {
-			return Partner{}, err
-		}
-		partner.LastUsedAt = &now
-		return partner, ErrPartnerDisabled
-	}
 	now := s.cfg.Now().UTC()
-	if _, err = s.db.Exec(`UPDATE partners SET last_used_at=? WHERE id=?`, partnerTime(now), partner.ID); err != nil {
+	if partner.LastUsedAt != nil && now.Sub(*partner.LastUsedAt) < lastUsedStampInterval {
+		// The stored stamp is fresh enough; keep it and skip the write.
+		if partner.Status == "disabled" {
+			return partner, ErrPartnerDisabled
+		}
+		return partner, nil
+	}
+	// Worth a writer round trip: stamp under the store lock, including the
+	// 403 path for a disabled partner.
+	s.mu.Lock()
+	_, err = s.db.Exec(`UPDATE partners SET last_used_at=? WHERE id=?`, partnerTime(now), partner.ID)
+	s.mu.Unlock()
+	if err != nil {
 		return Partner{}, err
 	}
 	partner.LastUsedAt = &now
+	if partner.Status == "disabled" {
+		return partner, ErrPartnerDisabled
+	}
 	return partner, nil
 }
 
@@ -899,19 +912,19 @@ func (s *Store) PartnerVoid(partnerID, ref, reason string) (PartnerVoidResult, e
 	return PartnerVoidResult{Ref: ref, State: "voided", KeysDisabled: disabled}, nil
 }
 
-// PartnerStatus returns the order and its keys with computed key status.
+// PartnerStatus returns the order and its keys with computed key status. It
+// reads through the read-only pool and never takes s.mu.
 func (s *Store) PartnerStatus(partnerID, ref string) (PartnerStatusResult, error) {
 	ref = strings.TrimSpace(ref)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	order, found, err := s.partnerOrderOn(s.db, partnerID, ref)
+	db := s.readDB()
+	order, found, err := s.partnerOrderOn(db, partnerID, ref)
 	if err != nil {
 		return PartnerStatusResult{}, err
 	}
 	if !found {
 		return PartnerStatusResult{}, ErrRefNotFound
 	}
-	keys, err := s.partnerKeyStatusesOn(s.db, partnerID, ref)
+	keys, err := s.partnerKeyStatusesOn(db, partnerID, ref)
 	if err != nil {
 		return PartnerStatusResult{}, err
 	}
@@ -945,9 +958,8 @@ func (s *Store) PartnerRefs(partnerID string, query PartnerRefsQuery) (PartnerRe
 		where = append(where, "(created_at > ? OR (created_at = ? AND ref > ?))")
 		args = append(args, at, at, cursorRef)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(`SELECT ref, state, quantity, plan_id, order_id, created_at FROM partner_orders WHERE `+strings.Join(where, " AND ")+` ORDER BY created_at, ref LIMIT ?`, append(args, limit+1)...)
+	// Reads through the read-only pool; s.mu is not taken.
+	rows, err := s.readDB().Query(`SELECT ref, state, quantity, plan_id, order_id, created_at FROM partner_orders WHERE `+strings.Join(where, " AND ")+` ORDER BY created_at, ref LIMIT ?`, append(args, limit+1)...)
 	if err != nil {
 		return PartnerRefsResult{}, err
 	}
@@ -1088,9 +1100,9 @@ func (s *Store) ListPartnerCalls(query PartnerCallQuery) ([]PartnerCall, string,
 	if len(where) > 0 {
 		clause = strings.Join(where, " AND ")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(`SELECT id, partner_id, at, op, http_status, code, ref, latency_ms, client_ip FROM partner_calls WHERE `+clause+` ORDER BY at DESC, id DESC LIMIT ?`, append(args, limit+1)...)
+	// Reads through the read-only pool and never takes s.mu, so the call log
+	// cannot block request writes.
+	rows, err := s.readDB().Query(`SELECT id, partner_id, at, op, http_status, code, ref, latency_ms, client_ip FROM partner_calls WHERE `+clause+` ORDER BY at DESC, id DESC LIMIT ?`, append(args, limit+1)...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1154,9 +1166,9 @@ func (s *Store) ListPartnerOrders(query PartnerOrderQuery) ([]PartnerOrder, stri
 	if len(where) > 0 {
 		clause = strings.Join(where, " AND ")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(partnerOrderSelect+` WHERE `+clause+` ORDER BY created_at DESC, (partner_id || '|' || ref) DESC LIMIT ?`, append(args, limit+1)...)
+	// Reads through the read-only pool and never takes s.mu, so the order
+	// list cannot block request writes.
+	rows, err := s.readDB().Query(partnerOrderSelect+` WHERE `+clause+` ORDER BY created_at DESC, (partner_id || '|' || ref) DESC LIMIT ?`, append(args, limit+1)...)
 	if err != nil {
 		return nil, "", err
 	}

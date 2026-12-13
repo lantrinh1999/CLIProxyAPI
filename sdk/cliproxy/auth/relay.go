@@ -387,6 +387,12 @@ func (m *Manager) relayAuthAvailable(auth *Auth, model string, now time.Time) bo
 	if auth == nil {
 		return false
 	}
+	// Upstream treats an unavailable auth with no recorded failure reason as an
+	// orphaned credential and lets selectors pick it again; the relay rotation
+	// keeps the stricter fork rule and never picks an unavailable auth.
+	if auth.Unavailable {
+		return false
+	}
 	if !auth.HasValidAccessToken(now) {
 		if !authHasRefreshCredential(auth) {
 			return false
@@ -688,7 +694,7 @@ func relayResult(auth *Auth, model string, err *Error) Result {
 	return Result{
 		AuthID: auth.ID, Provider: "codex", Model: model, RouteModel: model,
 		Success: err == nil, Error: err, CredentialVersion: auth.CredentialVersion,
-		RegistrationEpoch: auth.RegistrationEpoch,
+		RegistrationEpoch: auth.RegistrationEpoch, KeepRawModel: true,
 	}
 }
 
